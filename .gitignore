@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.bak
+captcha_solver_state.json
+captcha_solver_state.json.tmp
