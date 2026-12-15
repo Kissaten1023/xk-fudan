@@ -8,8 +8,9 @@
 4. 立即停止输入, 遇到图形验证时调用一次性的自动拖动程序;
 5. 自动确认继续提示, 检测到选课结果弹窗后自动点击“确认”/“关闭”, 再继续下一行.
 
-图形验证由独立的 captcha_solver.py 完成. 主程序以浏览器中“图形验证”消失和
-接下来的“选课结果”出现作为继续条件, 不以求解器的退出码判定验证通过.
+图形验证的求解逻辑在 captcha_solver.py 中, 主程序在自身进程内直接调用.
+主程序以浏览器中“图形验证”消失和接下来的“选课结果”出现作为继续条件,
+不以求解逻辑的返回值判定验证通过.
 """
 
 from __future__ import annotations
@@ -41,8 +42,10 @@ DEFAULT_CODES_FILE = Path(r"C:\Users\10990\Desktop\课程代码实验版.txt")
 SOLVER_FILE = BASE_DIR / "captcha_solver.py"
 SOLVER_LOG_FILE = BASE_DIR / "captcha_solver.log"
 SOLVER_TIMEOUT = 35.0
+VERIFY_TIMEOUT = 15.0
 RESULT_TIMEOUT = 90.0
-VERSION = "1.3.0"
+SELECT_BURST_INTERVAL = 5.1
+VERSION = "1.5.0"
 
 
 def enable_dpi_awareness() -> None:
@@ -68,6 +71,8 @@ from tkinter import filedialog, messagebox, ttk  # noqa: E402
 UIA = auto.uiautomation
 UIA_NAME_ID = UIA.PropertyId.NameProperty
 UIA_CONTROL_TYPE_ID = UIA.PropertyId.ControlTypeProperty
+UIA_AUTOMATION_ID_ID = UIA.PropertyId.AutomationIdProperty
+UIA_CLASS_NAME_ID = UIA.PropertyId.ClassNameProperty
 UIA_TREE_DESCENDANTS = 4
 CTRL_BUTTON = UIA.ControlType.ButtonControl
 CTRL_EDIT = UIA.ControlType.EditControl
@@ -220,8 +225,8 @@ class SelectionPage:
         self.root_element = window_control.Element
         self._conditions = {}
 
-    def _condition(self, name=None, control_type=None):
-        key = (name, control_type)
+    def _condition(self, name=None, control_type=None, automation_id=None, class_name=None):
+        key = (name, control_type, automation_id, class_name)
         cached = self._conditions.get(key)
         if cached is not None:
             return cached
@@ -230,12 +235,19 @@ class SelectionPage:
             parts.append(self.uia.CreatePropertyCondition(UIA_NAME_ID, str(name)))
         if control_type is not None:
             parts.append(self.uia.CreatePropertyCondition(UIA_CONTROL_TYPE_ID, int(control_type)))
-        if len(parts) == 2:
-            cond = self.uia.CreateAndCondition(parts[0], parts[1])
-        elif len(parts) == 1:
-            cond = parts[0]
-        else:
+        if automation_id is not None:
+            parts.append(
+                self.uia.CreatePropertyCondition(UIA_AUTOMATION_ID_ID, str(automation_id))
+            )
+        if class_name is not None:
+            parts.append(
+                self.uia.CreatePropertyCondition(UIA_CLASS_NAME_ID, str(class_name))
+            )
+        if not parts:
             raise AutomationError("UIA 查询条件不能为空")
+        cond = parts[0]
+        for part in parts[1:]:
+            cond = self.uia.CreateAndCondition(cond, part)
         self._conditions[key] = cond
         return cond
 
@@ -252,10 +264,18 @@ class SelectionPage:
         except Exception:
             return False
 
-    def find(self, name=None, control_type=None, visible=True):
+    def find(
+        self,
+        name=None,
+        control_type=None,
+        visible=True,
+        automation_id=None,
+        class_name=None,
+    ):
         try:
             array = self.root_element.FindAll(
-                UIA_TREE_DESCENDANTS, self._condition(name, control_type)
+                UIA_TREE_DESCENDANTS,
+                self._condition(name, control_type, automation_id, class_name),
             )
         except Exception as exc:
             raise AutomationError(f"读取页面元素失败: {exc}") from exc
@@ -439,22 +459,32 @@ def find_selection_window(timeout: float = 6.0):
     while True:
         try:
             root = auto.GetRootControl()
-            candidates = []
+            windows = []
             for child in root.GetChildren():
                 try:
                     if child.ClassName != "Chrome_WidgetWin_1" or not child.Name:
                         continue
-                    page = SelectionPage(child)
-                    if not page.has_form_controls_any_visibility():
-                        continue
-                    priority = 0 if "选课" in child.Name else 1
-                    candidates.append((priority, child, page))
-                except Exception as exc:
-                    last_error = str(exc)
-            if candidates:
-                candidates.sort(key=lambda item: item[0])
-                _, window, page = candidates[0]
-                return window, page
+                    windows.append(child)
+                except Exception:
+                    continue
+            groups = []
+            titled = [child for child in windows if "选课" in (child.Name or "")]
+            if titled:
+                groups.append(titled)
+            groups.append(windows)
+            for group in groups:
+                candidates = []
+                for child in group:
+                    try:
+                        page = SelectionPage(child)
+                        if not page.has_form_controls_any_visibility():
+                            continue
+                        candidates.append((child, page))
+                    except Exception as exc:
+                        last_error = str(exc)
+                if candidates:
+                    window, page = candidates[0]
+                    return window, page
         except Exception as exc:
             last_error = str(exc)
         if time.monotonic() - start >= timeout:
@@ -559,6 +589,22 @@ def append_file_log(message: str, level: str = "INFO") -> None:
         pass
 
 
+_solver_module = None
+
+
+def load_solver_module():
+    """加载验证码求解模块, 让主程序可以直接在进程内调用求解逻辑."""
+    global _solver_module
+    if _solver_module is not None:
+        return _solver_module
+    # 以脚本方式运行时模块名是 __main__; 让求解器里的 import xk_macro 复用当前模块.
+    sys.modules.setdefault("xk_macro", sys.modules[__name__])
+    import captcha_solver
+
+    _solver_module = captcha_solver
+    return captcha_solver
+
+
 class MacroWorker(threading.Thread):
     """在独立线程中执行选课流程."""
 
@@ -569,6 +615,10 @@ class MacroWorker(threading.Thread):
         self.pause_event = pause_event
         self.emit = emit
         self.page: Optional[SelectionPage] = None
+        self._form_controls = None
+        self._result_closing = False
+        self._select_burst_count = 0
+        self._select_burst_first = 0.0
         self.current_index = -1
         self.processed = 0
         self.skipped = 0
@@ -596,6 +646,23 @@ class MacroWorker(threading.Thread):
                 time.sleep(0.1)
             self.status("继续运行", "wait")
 
+    def _wait_for_select_slot(self) -> None:
+        """避免站点“操作太过频繁”: 每两次选课请求后等待约 5 秒再继续."""
+        if self._select_burst_count >= 2:
+            wait = self._select_burst_first + SELECT_BURST_INTERVAL - time.monotonic()
+            if wait > 0:
+                self.log(f"等待选课频率间隔 {wait:.1f} 秒")
+                self.status(f"等待选课频率间隔 {wait:.1f} 秒", "wait")
+                end = time.monotonic() + wait
+                while time.monotonic() < end:
+                    if self.stop_event.is_set():
+                        raise Stopped()
+                    time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+            self._select_burst_count = 0
+        if self._select_burst_count == 0:
+            self._select_burst_first = time.monotonic()
+        self._select_burst_count += 1
+
     def run(self) -> None:
         started_at = time.monotonic()
         try:
@@ -609,7 +676,6 @@ class MacroWorker(threading.Thread):
                     raise AutomationError(
                         "无法把 Edge 切换到前台. 请确认 Edge 未最小化, 且本程序运行在浏览器所在桌面"
                     )
-                time.sleep(0.05)
                 self._initial_page_check()
                 self.status("页面就绪, 准备开始", "ok")
                 for index, code in enumerate(self.codes):
@@ -624,6 +690,10 @@ class MacroWorker(threading.Thread):
                     else:
                         self.processed += 1
                         self.row(index, "已处理")
+                if self._result_closing:
+                    if not self._wait_result_closed(8.0):
+                        raise AutomationError("最后一行的选课结果弹窗没有关闭")
+                    self._result_closing = False
                 elapsed = time.monotonic() - started_at
                 summary = (
                     f"全部完成, 处理 {self.processed} 行, 跳过 {self.skipped} 行, "
@@ -673,6 +743,66 @@ class MacroWorker(threading.Thread):
         value = page.field_value(course).strip()
         if value:
             raise AutomationError(f"“课程”框不为空({value[:30]}), 请先清空后再开始")
+        self._form_controls = (course, task, query)
+
+    def _form(self):
+        if self._form_controls is None:
+            self._form_controls = self.page.form_controls()
+        course, task, query = self._form_controls
+        if course is None:
+            raise AutomationError("没有找到“课程”输入框")
+        if task is None:
+            raise AutomationError("没有找到“任务信息”输入框")
+        if query is None:
+            raise AutomationError("没有找到“查询”按钮")
+        return course, task, query
+
+    def _fill_task_code(self, task, code: str, allow_click: bool = True):
+        page = self.page
+        if not focus_window(page.hwnd):
+            raise AutomationError("无法把 Edge 切换到前台")
+        control = auto.Control.CreateControlFromElement(task)
+        pasted = ""
+        attempts = 2 if allow_click else 1
+        for attempt in range(attempts):
+            if attempt == 0:
+                try:
+                    control.SetFocus()
+                except Exception as exc:
+                    if not allow_click:
+                        raise AutomationError(f"无法聚焦“任务信息”输入框: {exc}") from exc
+                    point = page.center(task)
+                    auto.Click(point[0], point[1], waitTime=0.01)
+            else:
+                # SetFocus 后内容仍未写对时, 退回一次真实点击再粘贴.
+                point = page.center(task)
+                auto.Click(point[0], point[1], waitTime=0.01)
+            time.sleep(0.005)
+            if not _is_foreground(page.hwnd):
+                raise AutomationError("输入“任务信息”前 Edge 不在前台")
+            auto.SendKeys("{Ctrl}a", interval=0.005, waitTime=0.005)
+            set_clipboard(code)
+            if not _is_foreground(page.hwnd):
+                raise AutomationError("写入剪贴板后 Edge 没有保持在前台")
+            auto.SendKeys("{Ctrl}v", interval=0.005, waitTime=0.01)
+            time.sleep(0.01)
+            for _ in range(10):
+                try:
+                    pasted = page.field_value(task).strip()
+                except Exception:
+                    task = page.find_input_by_label(TASK_LABEL)
+                    if task is None:
+                        raise AutomationError("粘贴后找不到“任务信息”输入框")
+                    control = auto.Control.CreateControlFromElement(task)
+                    course, _old_task, query = self._form_controls
+                    self._form_controls = (course, task, query)
+                    pasted = page.field_value(task).strip()
+                if pasted == code:
+                    return task
+                time.sleep(0.01)
+        raise AutomationError(
+            f"“任务信息”框内容不是当前行: 期望 {code!r}, 实际 {pasted!r}"
+        )
 
     def _process_line(self, index: int, code: str) -> str:
         page = self.page
@@ -680,69 +810,60 @@ class MacroWorker(threading.Thread):
             raise AutomationError("选课页面未初始化")
         if not focus_window(page.hwnd):
             raise AutomationError("无法把 Edge 切换到前台")
-        time.sleep(0.03)
-        ensure_clean_page(page)
-        course, task, query = page.form_controls()
-        if task is None:
-            raise AutomationError("没有找到“任务信息”输入框")
-        if query is None:
-            raise AutomationError("没有找到“查询”按钮")
-        if course is None:
-            raise AutomationError("没有找到“课程”输入框")
+        course, task, query = self._form()
         course_value = page.field_value(course).strip()
         if course_value:
             raise AutomationError(f"“课程”框不为空({course_value[:30]}), 请先清空后再继续")
 
-        if not focus_window(page.hwnd):
-            raise AutomationError("无法把 Edge 切换到前台")
-        click_point = page.center(task)
-        auto.Click(click_point[0], click_point[1], waitTime=0.03)
-        time.sleep(0.02)
-        if not _is_foreground(page.hwnd):
-            raise AutomationError("点击输入框后 Edge 没有保持在前台")
-        auto.SendKeys("{Ctrl}a", interval=0.01, waitTime=0.012)
-        auto.SendKeys("{Delete}", interval=0.01, waitTime=0.012)
-        set_clipboard(code)
-        if not _is_foreground(page.hwnd):
-            raise AutomationError("写入剪贴板后 Edge 没有保持在前台")
-        auto.SendKeys("{Ctrl}v", interval=0.01, waitTime=0.04)
-        time.sleep(0.02)
-        pasted = ""
-        for _ in range(12):
+        prefetched = False
+        if self._result_closing:
+            if page.dialog_visible(CAPTCHA_TITLE):
+                raise AutomationError("结果弹窗关闭期间出现图形验证弹窗")
             try:
-                pasted = page.field_value(task).strip()
-            except Exception:
-                task = page.find_input_by_label(TASK_LABEL)
-                if task is None:
-                    raise AutomationError("粘贴后找不到“任务信息”输入框")
-                pasted = page.field_value(task).strip()
-            if pasted == code:
-                break
-            time.sleep(0.02)
-        if pasted != code:
-            raise AutomationError(
-                f"“任务信息”框内容不是当前行: 期望 {code!r}, 实际 {pasted!r}"
-            )
+                task = self._fill_task_code(task, code, allow_click=False)
+                task_control = auto.Control.CreateControlFromElement(task)
+                if not bool(getattr(task_control, "HasKeyboardFocus", False)):
+                    raise AutomationError("任务信息框未获得键盘焦点")
+                if not _is_foreground(page.hwnd):
+                    raise AutomationError("预取查询前 Edge 不在前台")
+                auto.SendKeys("{Enter}", interval=0.005, waitTime=0.01)
+                prefetched = True
+                self.log(f"已在结果弹窗淡出期间填入并预取查询 {code}")
+            except AutomationError as exc:
+                self.log(f"结果弹窗关闭期间无法预取 {code}: {exc}", "warn")
+        if prefetched:
+            self.status("查询中, 等待唯一结果", "wait")
+            self.log(f"已查询 {code}, 等待唯一结果")
+        else:
+            if self._result_closing:
+                if not self._wait_result_closed(8.0):
+                    raise AutomationError("上一行的选课结果弹窗没有关闭")
+                self._result_closing = False
+            task = self._fill_task_code(task, code)
+            if not focus_window(page.hwnd):
+                raise AutomationError("无法把 Edge 切换到前台")
+            query_point = page.center(query)
+            auto.Click(query_point[0], query_point[1], waitTime=0.01)
+            self.status("查询中, 等待唯一结果", "wait")
+            self.log(f"已查询 {code}, 等待唯一结果")
 
-        query = page.find_query_button()
-        if query is None:
-            raise AutomationError("粘贴后找不到“查询”按钮")
-        if not focus_window(page.hwnd):
-            raise AutomationError("无法把 Edge 切换到前台")
-        query_point = page.center(query)
-        auto.Click(query_point[0], query_point[1], waitTime=0.02)
-        self.status("查询中, 等待唯一结果", "wait")
-        self.log(f"已查询 {code}, 等待唯一结果")
-
-        outcome, select_button = self._wait_for_unique_result(code)
+        outcome, select_button = self._wait_for_unique_result(
+            code, fallback_query=query if prefetched else None
+        )
         if outcome == "already":
             self.status(f"{code} 已在已选课程中, 跳过", "info")
             self.log(f"{code} 已是“已选中”, 跳过", "ok")
             return "already"
+        if self._result_closing:
+            if not self._wait_result_closed(8.0):
+                raise AutomationError("上一行的选课结果弹窗没有关闭")
+            self._result_closing = False
+            time.sleep(0.04)
+        self._wait_for_select_slot()
         if not focus_window(page.hwnd):
             raise AutomationError("无法把 Edge 切换到前台")
         select_point = page.center(select_button)
-        auto.Click(select_point[0], select_point[1], waitTime=0.02)
+        auto.Click(select_point[0], select_point[1], waitTime=0.01)
         self.status("已点击选课, 等待自动图形验证", "warn")
         self.log("已点击选课, 停止输入, 等待自动图形验证", "warn")
         self.row(index, "等待验证")
@@ -753,59 +874,79 @@ class MacroWorker(threading.Thread):
         else:
             self.status("结果弹窗已关闭, 继续下一行", "wait")
             self.log("结果弹窗已关闭, 继续下一行; 本次结果确认不是程序自动完成", "warn")
-        time.sleep(0.05)
         return "selected"
 
-    def _wait_for_unique_result(self, code: str):
+    def _wait_for_unique_result(
+        self, code: str, fallback_query=None, fallback_after: float = 0.6
+    ):
         page = self.page
-        deadline = time.monotonic() + 15.0
+        started = time.monotonic()
+        deadline = started + 15.0
         stable_select = 0
         stable_already = 0
         last_buttons = []
         last_cells = []
+        saw_target = False
+        fallback_done = False
         while time.monotonic() < deadline:
             if self.stop_event.is_set():
                 raise Stopped()
             target_cells = page.find_code_cells(code)
-            select_buttons = page.find_select_buttons()
-            drop_buttons = page.find_drop_buttons()
-            last_buttons = select_buttons
             last_cells = target_cells
-            if len(target_cells) == 1:
-                row_rect = page.rect(target_cells[0])
-                select_in_row = []
-                drop_in_row = []
-                for button in select_buttons:
-                    button_rect = page.rect(button)
-                    button_center_y = (button_rect[1] + button_rect[3]) / 2
-                    if row_rect[1] - 8 <= button_center_y <= row_rect[3] + 8:
-                        select_in_row.append(button)
+            if target_cells:
+                saw_target = True
+            if (
+                fallback_query is not None
+                and not fallback_done
+                and not saw_target
+                and time.monotonic() - started >= fallback_after
+                and not page.dialog_visible(RESULT_TITLE)
+            ):
+                self.log(f"预取查询 {code} 未出现结果, 回退触发查询")
+                self._invoke_control(fallback_query, f"为 {code} 触发查询")
+                fallback_done = True
+            if len(target_cells) != 1:
+                stable_select = 0
+                stable_already = 0
+                time.sleep(0.01)
+                continue
+            row_rect = page.rect(target_cells[0])
+            select_buttons = page.find_select_buttons()
+            last_buttons = select_buttons
+            select_button = None
+            if len(select_buttons) == 1:
+                button = select_buttons[0]
+                button_rect = page.rect(button)
+                button_center_y = (button_rect[1] + button_rect[3]) / 2
+                if (
+                    row_rect[1] - 8 <= button_center_y <= row_rect[3] + 8
+                    and bool(_com_safe(lambda: button.CurrentIsEnabled, False))
+                ):
+                    select_button = button
+            if select_button is not None:
+                stable_select += 1
+                stable_already = 0
+                if stable_select >= 1:
+                    return "selectable", select_button
+            else:
+                # 只有目标行没有可用“选课”按钮时才扫描“退课”, 减少每轮 UIA 查询.
+                drop_buttons = page.find_drop_buttons()
+                drop_in_row = False
                 for button in drop_buttons:
                     button_rect = page.rect(button)
                     button_center_y = (button_rect[1] + button_rect[3]) / 2
                     if row_rect[1] - 8 <= button_center_y <= row_rect[3] + 8:
-                        drop_in_row.append(button)
-                if (
-                    len(select_buttons) == 1
-                    and len(select_in_row) == 1
-                    and bool(select_in_row[0].CurrentIsEnabled)
-                ):
-                    stable_select += 1
-                    stable_already = 0
-                    if stable_select >= 3:
-                        return "selectable", select_in_row[0]
-                elif drop_in_row:
+                        drop_in_row = True
+                        break
+                if drop_in_row:
                     stable_already += 1
                     stable_select = 0
-                    if stable_already >= 3:
+                    if stable_already >= 1:
                         return "already", None
                 else:
                     stable_select = 0
                     stable_already = 0
-            else:
-                stable_select = 0
-                stable_already = 0
-            time.sleep(0.04)
+            time.sleep(0.01)
         if len(last_cells) == 1:
             cell_name = _com_safe(lambda: last_cells[0].CurrentName, "") or ""
             state = (
@@ -819,21 +960,47 @@ class MacroWorker(threading.Thread):
             )
         raise AutomationError(f"没有找到唯一可选结果: {state}")
 
+    def _invoke_control(self, element, action: str) -> None:
+        try:
+            control = auto.Control.CreateControlFromElement(element)
+            pattern = control.GetInvokePattern()
+            if pattern is None:
+                raise AutomationError(f"控件不支持 Invoke: {action}")
+            pattern.Invoke()
+        except AutomationError:
+            raise
+        except Exception as exc:
+            raise AutomationError(f"无法{action}: {exc}") from exc
+
     def _click_control(self, element, action: str) -> None:
         page = self.page
         if not focus_window(page.hwnd):
             raise AutomationError(f"无法把 Edge 切换到前台以{action}")
         point = page.center(element)
-        auto.Click(point[0], point[1], waitTime=0.04)
+        auto.Click(point[0], point[1], waitTime=0.01)
 
     def _wait_result_closed(self, timeout: float = 3.0) -> bool:
         end = time.monotonic() + timeout
+        next_click = time.monotonic() + 0.5
+        retried = False
         while time.monotonic() < end:
             if self.stop_event.is_set():
                 raise Stopped()
             if not self.page.dialog_visible(RESULT_TITLE):
                 return True
-            time.sleep(0.03)
+            now = time.monotonic()
+            if now >= next_click:
+                next_click = now + 0.5
+                found = self.page.find_result_confirm_button()
+                if found is not None:
+                    if not retried:
+                        self.log("选课结果弹窗首次关闭未生效, 重试关闭", "warn")
+                        retried = True
+                    try:
+                        self._click_control(found[0], "重试关闭选课结果弹窗")
+                    except AutomationError:
+                        pass
+            time.sleep(0.01)
         return False
 
     @staticmethod
@@ -865,73 +1032,44 @@ class MacroWorker(threading.Thread):
             raise AutomationError("选课页面未初始化")
         if not SOLVER_FILE.exists():
             raise AutomationError(f"找不到图形验证自动求解程序: {SOLVER_FILE}")
-        command = [
-            str(self._solver_python()),
-            str(SOLVER_FILE),
-            "--hwnd",
-            hex(int(page.hwnd)),
-        ]
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            proc = subprocess.Popen(
-                command,
-                cwd=str(BASE_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
+            solver = load_solver_module()
         except Exception as exc:
-            raise AutomationError(f"无法启动图形验证自动求解程序: {exc}") from exc
-        self.log(f"已启动图形验证自动求解程序, PID {proc.pid}")
-        started = time.monotonic()
-        stop_noted = False
-        timed_out = False
-        while True:
-            if self.stop_event.is_set() and not stop_noted:
-                stop_noted = True
-                self.log("已请求停止, 等待当前验证拖动结束, 避免鼠标按键未释放", "warn")
-            if proc.poll() is not None:
-                break
-            if time.monotonic() - started > SOLVER_TIMEOUT:
-                timed_out = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                # 终止子进程时可能仍处于按住滑块的状态.
-                self._release_left_mouse()
-                break
-            time.sleep(0.05)
-        exit_code = proc.poll()
-        if timed_out:
+            raise AutomationError(f"无法加载图形验证自动求解模块: {exc}") from exc
+        for attempt in range(1, 3):
+            if self.stop_event.is_set():
+                raise Stopped()
+            slow_drag = attempt > 1
+            mode = "慢速拖动重试" if slow_drag else "快速拖动"
+            self.log(f"开始内置图形验证自动求解 ({mode})")
+            started = time.monotonic()
+            # 求解器内置等待均有超时; watchdog 只用于在异常卡住时释放鼠标.
+            watchdog = threading.Timer(SOLVER_TIMEOUT, self._release_left_mouse)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                result = solver.solve_page(page, int(page.hwnd), slow_drag=slow_drag)
+            except Exception as exc:
+                raise AutomationError(f"图形验证自动求解异常: {exc}") from exc
+            finally:
+                watchdog.cancel()
+            elapsed = time.monotonic() - started
+            # 以浏览器状态作为唯一判据; 求解器返回值只用于诊断.
+            if not page.dialog_visible(CAPTCHA_TITLE):
+                if self.stop_event.is_set():
+                    raise Stopped()
+                self.log(f"图形验证自动求解完成 (结果 {result}, 用时 {elapsed:.2f} 秒)")
+                return
+            if attempt < 2:
+                self.log("第一次图形验证未通过, 等待新图后用慢速拖动重试", "warn")
+                self.status("图形验证未通过, 自动重试", "warn")
+                time.sleep(0.35)
+                continue
             tail = self._solver_log_tail()
             detail = f"; 最后输出: {tail}" if tail else ""
             raise AutomationError(
-                f"图形验证自动求解超时 ({SOLVER_TIMEOUT:.0f} 秒), 已终止{detail}"
+                f"图形验证自动求解未通过: 验证框仍在 (结果 {result}){detail}"
             )
-        # 以浏览器状态作为唯一判据; 子进程退出码只用于诊断.
-        if page.dialog_visible(CAPTCHA_TITLE):
-            settle_end = time.monotonic() + 0.8
-            while time.monotonic() < settle_end:
-                if not page.dialog_visible(CAPTCHA_TITLE):
-                    break
-                time.sleep(0.05)
-            if page.dialog_visible(CAPTCHA_TITLE):
-                tail = self._solver_log_tail()
-                detail = f"; 最后输出: {tail}" if tail else ""
-                raise AutomationError(
-                    f"图形验证自动求解未通过: 验证框仍在 (退出码 {exit_code}){detail}"
-                )
-        if self.stop_event.is_set():
-            raise Stopped()
-        self.log(f"图形验证自动求解进程结束 (退出码 {exit_code})")
 
     def _wait_for_verification_gate(self) -> str:
         page = self.page
@@ -951,7 +1089,7 @@ class MacroWorker(threading.Thread):
             if captcha:
                 if not captcha_attempted:
                     captcha_attempted = True
-                    self.log("检测到“图形验证”弹窗, 启动一次性自动拖动程序")
+                    self.log("检测到“图形验证”弹窗, 开始内置自动拖动求解")
                     self.status("正在自动完成图形验证", "warn")
                     self.row(self.current_index, "自动验证")
                     self._run_captcha_solver()
@@ -961,20 +1099,6 @@ class MacroWorker(threading.Thread):
                     continue
                 if solver_finished_at and now - solver_finished_at > 1.5:
                     raise AutomationError("“图形验证”弹窗在自动尝试后重新出现")
-
-            # 只自动处理已确认的继续提示, 不处理图形验证
-            if not captcha:
-                prompt_button, prompt_text = page.find_safe_confirm()
-                if prompt_button is not None and not (
-                    prompt_text == last_prompt and now - last_prompt_at < 1.5
-                ):
-                    self.log(f"检测到继续确认提示: {prompt_text[:80]}, 自动点击确认", "warn")
-                    self.status("自动确认提示", "wait")
-                    self._click_control(prompt_button, "点击确认提示")
-                    last_prompt = prompt_text
-                    last_prompt_at = time.monotonic()
-                    time.sleep(0.1)
-                    continue
 
             result = page.dialog_visible(RESULT_TITLE)
             if result:
@@ -990,11 +1114,8 @@ class MacroWorker(threading.Thread):
                         self.log(f"检测到结果弹窗的“{confirm_label}”按钮, 自动点击", "ok")
                         self.status("自动点击选课结果确认按钮", "wait")
                         self._click_control(confirm_button, "点击选课结果确认按钮")
-                        if not self._wait_result_closed(5.0):
-                            raise AutomationError(
-                                f"已点击结果弹窗的“{confirm_label}”按钮, 但弹窗没有消失"
-                            )
-                        self.log("“选课结果”弹窗已自动确认关闭", "ok")
+                        self._result_closing = True
+                        self.log("已点击结果弹窗确认按钮, 继续下一行", "ok")
                         return "auto_confirm"
                     if result_seen_at and now - result_seen_at > 60.0:
                         raise AutomationError(
@@ -1003,6 +1124,20 @@ class MacroWorker(threading.Thread):
             elif result_seen:
                 self.log("“选课结果”弹窗已关闭, 继续下一行", "ok")
                 return "closed"
+
+            # 只在没有验证和结果弹窗时检查少见的继续提示.
+            if not captcha and not result:
+                prompt_button, prompt_text = page.find_safe_confirm()
+                if prompt_button is not None and not (
+                    prompt_text == last_prompt and now - last_prompt_at < 1.5
+                ):
+                    self.log(f"检测到继续确认提示: {prompt_text[:80]}, 自动点击确认", "warn")
+                    self.status("自动确认提示", "wait")
+                    self._click_control(prompt_button, "点击确认提示")
+                    last_prompt = prompt_text
+                    last_prompt_at = time.monotonic()
+                    time.sleep(0.1)
+                    continue
 
             if (
                 solver_finished_at
@@ -1021,7 +1156,15 @@ class MacroWorker(threading.Thread):
             ):
                 last_warning = now
                 self.log("已点击选课, 暂未检测到验证或结果弹窗, 继续等待页面响应", "warn")
-            time.sleep(0.05)
+            if (
+                not captcha_attempted
+                and not result_seen
+                and now - start > VERIFY_TIMEOUT
+            ):
+                raise AutomationError(
+                    f"点击选课后 {VERIFY_TIMEOUT:.0f} 秒内没有出现图形验证或选课结果弹窗"
+                )
+            time.sleep(0.02)
 
 
 # ---------------------------------------------------------------------------
@@ -1047,6 +1190,10 @@ class MacroApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._update_buttons()
         self._refresh_preview(initial=True)
+        try:
+            load_solver_module()
+        except Exception:
+            pass
         self.root.after(80, self._drain_events)
 
     # 基础界面 ----------------------------------------------------------

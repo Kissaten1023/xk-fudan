@@ -21,6 +21,7 @@ import math
 import sys
 import time
 from collections import deque
+from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
@@ -48,11 +49,129 @@ PIECE_CENTER_RATIO = 49.5 / 706.0
 # 因此先等一小段时间, 并排除最近使用过的拼图指纹.
 # 正常已记录过指纹时等 0.15 秒, 首次运行没有指纹记录时多等一会儿.
 FIRST_RUN_SETTLE = 0.8
-NORMAL_SETTLE = 0.15
+NORMAL_SETTLE = 0.3
 READY_TIMEOUT = 12.0
 STALE_WAIT = 4.0
-STABILITY_DELAY = 0.12
+STABILITY_DELAY = 0.02
 STATE_HASH_LIMIT = 5
+
+
+class _BitmapInfoHeader(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BitmapInfo(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BitmapInfoHeader),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
+
+
+_GDI_SRCCOPY = 0x00CC0020
+_GDI_DIB_RGB_COLORS = 0
+_gdi_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_gdi_gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+_gdi_user32.GetDC.argtypes = [wintypes.HWND]
+_gdi_user32.GetDC.restype = wintypes.HDC
+_gdi_user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_gdi_user32.ReleaseDC.restype = ctypes.c_int
+_gdi_gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+_gdi_gdi32.CreateCompatibleDC.restype = wintypes.HDC
+_gdi_gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_gdi_gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+_gdi_gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_gdi_gdi32.SelectObject.restype = wintypes.HGDIOBJ
+_gdi_gdi32.BitBlt.argtypes = [
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+]
+_gdi_gdi32.BitBlt.restype = wintypes.BOOL
+_gdi_gdi32.GetDIBits.argtypes = [
+    wintypes.HDC,
+    wintypes.HBITMAP,
+    wintypes.UINT,
+    wintypes.UINT,
+    wintypes.LPVOID,
+    ctypes.POINTER(_BitmapInfo),
+    wintypes.UINT,
+]
+_gdi_gdi32.GetDIBits.restype = ctypes.c_int
+_gdi_gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_gdi_gdi32.DeleteObject.restype = wintypes.BOOL
+_gdi_gdi32.DeleteDC.argtypes = [wintypes.HDC]
+_gdi_gdi32.DeleteDC.restype = wintypes.BOOL
+
+
+def _grab_region_gdi(bbox):
+    left, top, right, bottom = (int(value) for value in bbox)
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        raise OSError("invalid capture rectangle")
+    screen_dc = _gdi_user32.GetDC(None)
+    memory_dc = None
+    bitmap = None
+    old_bitmap = None
+    try:
+        memory_dc = _gdi_gdi32.CreateCompatibleDC(screen_dc)
+        bitmap = _gdi_gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+        if not memory_dc or not bitmap:
+            raise ctypes.WinError(ctypes.get_last_error())
+        old_bitmap = _gdi_gdi32.SelectObject(memory_dc, bitmap)
+        if not _gdi_gdi32.BitBlt(
+            memory_dc, 0, 0, width, height, screen_dc, left, top, _GDI_SRCCOPY
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _BitmapInfo()
+        info.bmiHeader.biSize = ctypes.sizeof(_BitmapInfoHeader)
+        info.bmiHeader.biWidth = width
+        info.bmiHeader.biHeight = height
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0
+        buffer = ctypes.create_string_buffer(width * height * 4)
+        if not _gdi_gdi32.GetDIBits(
+            memory_dc, bitmap, 0, height, buffer, ctypes.byref(info), _GDI_DIB_RGB_COLORS
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        raw = np.frombuffer(buffer, dtype=np.uint8).reshape(height, width, 4)
+        return raw[::-1, :, :3][:, :, ::-1].copy()
+    finally:
+        if old_bitmap is not None:
+            _gdi_gdi32.SelectObject(memory_dc, old_bitmap)
+        if bitmap is not None:
+            _gdi_gdi32.DeleteObject(bitmap)
+        if memory_dc is not None:
+            _gdi_gdi32.DeleteDC(memory_dc)
+        if screen_dc is not None:
+            _gdi_user32.ReleaseDC(None, screen_dc)
+
+
+def grab_rgb(bbox):
+    try:
+        return _grab_region_gdi(bbox)
+    except Exception:
+        shot = ImageGrab.grab(bbox=tuple(int(value) for value in bbox))
+        return np.asarray(shot.convert("RGB"))
 
 
 def log(message: str, level: str = "INFO") -> None:
@@ -173,8 +292,12 @@ def detect_hole(image: np.ndarray):
     if eligible.size == 0:
         return None, 0, None
     order = eligible[np.argsort(counts[eligible])[::-1]][:60]
-    candidates = []
+    best = None
     for index in order:
+        # 颜色按总像素数降序处理; 已找到的连通域比剩余颜色的总像素还大时,
+        # 后面不可能出现更大的目标缺口, 可安全停止.
+        if best is not None and int(counts[index]) < best[0]:
+            break
         value = int(values[index])
         mask = packed == value
         components = _components(mask)
@@ -195,37 +318,54 @@ def detect_hole(image: np.ndarray):
         if aspect < 0.55 or aspect > 1.25:
             continue
         color = [(value >> 16) & 255, (value >> 8) & 255, value & 255]
-        candidates.append((count, bbox, color, round(fill, 3)))
-    if not candidates:
+        if best is None or count > best[0]:
+            best = (count, bbox, color)
+    if best is None:
         return None, 0, None
     # 缺口是纯色大块; 符合条件的候选中面积最大的就是目标.
-    count, bbox, color, _fill = max(candidates, key=lambda item: item[0])
+    count, bbox, color = best
     return bbox, count, color
 
 
 def find_captcha_widgets(page):
-    if not page.dialog_visible(xk_macro.CAPTCHA_TITLE):
-        return None, None
     puzzle = None
-    for element in page.find(control_type=UIA.ControlType.ImageControl, visible=True):
-        try:
-            if element.CurrentAutomationId == "puzzleBox":
-                puzzle = element
-                break
-        except Exception:
-            pass
+    found = page.find(
+        automation_id="puzzleBox",
+        control_type=UIA.ControlType.ImageControl,
+        visible=True,
+    )
+    if found:
+        puzzle = found[0]
+    if puzzle is None:
+        for element in page.find(control_type=UIA.ControlType.ImageControl, visible=True):
+            try:
+                if element.CurrentAutomationId == "puzzleBox":
+                    puzzle = element
+                    break
+            except Exception:
+                pass
     slider = None
-    for element in page.find(control_type=UIA.ControlType.GroupControl, visible=True):
-        try:
-            if element.CurrentClassName.strip() == "slider-btn":
-                slider = element
-                break
-        except Exception:
-            pass
+    found = page.find(
+        class_name="slider-btn",
+        control_type=UIA.ControlType.GroupControl,
+        visible=True,
+    )
+    if found:
+        slider = found[0]
+    if slider is None:
+        for element in page.find(control_type=UIA.ControlType.GroupControl, visible=True):
+            try:
+                if element.CurrentClassName.strip() == "slider-btn":
+                    slider = element
+                    break
+            except Exception:
+                pass
     return puzzle, slider
 
 
-def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
+def drag_slider(
+    hwnd: int, start_x: int, start_y: int, delta_x: int, slow: bool = False
+) -> bool:
     if not xk_macro.focus_window(hwnd):
         return False
     if not xk_macro._is_foreground(hwnd):
@@ -234,8 +374,14 @@ def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
     screen_width, screen_height = auto.GetScreenSize()
     end_x = start_x + int(round(delta_x))
     end_y = start_y
+    if slow:
+        pre_pause, hold_pause, steps, step_delay, gap = 0.05, 0.04, 40, 0.009, 0.05
+        jitter = (19, 20, 21)
+    else:
+        pre_pause, hold_pause, steps, step_delay, gap = 0.015, 0.015, 16, 0.005, 0.015
+        jitter = (7, 8)
     auto.SetCursorPos(start_x, start_y)
-    time.sleep(0.05)
+    time.sleep(pre_pause)
     auto.mouse_event(
         auto.MouseEventFlag.LeftDown | auto.MouseEventFlag.Absolute,
         start_x * 65535 // screen_width,
@@ -243,13 +389,12 @@ def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
         0,
         0,
     )
-    time.sleep(0.04)
-    steps = 40
+    time.sleep(hold_pause)
     for index in range(1, steps + 1):
         t = index / steps
         eased = 0.5 - 0.5 * math.cos(math.pi * t)
         x = int(round(start_x + delta_x * eased))
-        y = start_y + (1 if index in (19, 20, 21) else 0)
+        y = start_y + (1 if index in jitter else 0)
         auto.mouse_event(
             auto.MouseEventFlag.Move | auto.MouseEventFlag.Absolute,
             x * 65535 // screen_width,
@@ -257,8 +402,8 @@ def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
             0,
             0,
         )
-        time.sleep(0.009)
-    time.sleep(0.05)
+        time.sleep(step_delay)
+    time.sleep(gap)
     auto.mouse_event(
         auto.MouseEventFlag.LeftUp | auto.MouseEventFlag.Absolute,
         end_x * 65535 // screen_width,
@@ -269,46 +414,79 @@ def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
     return True
 
 
-def solve(hwnd: int, dry_run: bool = False) -> int:
-    with xk_macro.auto.UIAutomationInitializerInThread():
-        window = xk_macro.auto.ControlFromHandle(hwnd)
-        if window is None:
-            log(f"无法获取窗口句柄 {hwnd}", "ERROR")
-            return 3
-        page = xk_macro.SelectionPage(window)
+class _ProvidedPage:
+    """供已初始化 UIA 的调用线程复用已有页面, 不再嵌套初始化 COM."""
 
+    def __init__(self, page):
+        self.page = page
+
+    def __enter__(self):
+        return self.page
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+
+def solve(hwnd: int, dry_run: bool = False, page=None, slow_drag: bool = False) -> int:
+    if page is not None:
+        context = _ProvidedPage(page)
+    else:
+        context = xk_macro.auto.UIAutomationInitializerInThread()
+    with context:
+        if page is None:
+            window = xk_macro.auto.ControlFromHandle(hwnd)
+            if window is None:
+                log(f"无法获取窗口句柄 {hwnd}", "ERROR")
+                return 3
+            page = xk_macro.SelectionPage(window)
+
+        started_at = time.perf_counter()
         recent_hashes = _load_recent_hashes()
         recent_set = set(recent_hashes)
         stale_since = {}
         stable_hash = None
-        last_detected_hash = None
-        last_detection = None
+        geometry_rects = None
         final = None
+        loop_count = 0
+        t_title = 0.0
+        t_widget = 0.0
+        t_grab = 0.0
+        t_detect = 0.0
         if not _ensure_foreground(hwnd):
             log("无法把 Edge 切换到前台", "ERROR")
             return 4
+        t0 = time.perf_counter()
+        title_visible = page.dialog_visible(xk_macro.CAPTCHA_TITLE)
+        t_title += time.perf_counter() - t0
+        if not title_visible:
+            log("当前没有可见的图形验证弹窗")
+            return 3
         # 给验证码弹窗留出时间加载这次的新图, 避免使用上一次的残留画面.
         time.sleep(NORMAL_SETTLE if recent_hashes else FIRST_RUN_SETTLE)
         deadline = time.monotonic() + READY_TIMEOUT
         while time.monotonic() < deadline:
-            if not page.dialog_visible(xk_macro.CAPTCHA_TITLE):
-                log("当前没有可见的图形验证弹窗")
-                return 3
-            puzzle, slider = find_captcha_widgets(page)
-            if puzzle is None or slider is None:
-                stable_hash = None
-                time.sleep(0.05)
-                continue
+            loop_count += 1
+            if geometry_rects is None:
+                t0 = time.perf_counter()
+                puzzle, slider = find_captcha_widgets(page)
+                if puzzle is None or slider is None:
+                    t_widget += time.perf_counter() - t0
+                    stable_hash = None
+                    time.sleep(0.02)
+                    continue
+                geometry_rects = (page.rect(puzzle), page.rect(slider))
+                t_widget += time.perf_counter() - t0
+            puzzle_rect, slider_rect = geometry_rects
             if not _ensure_foreground(hwnd):
                 log("等待拼图时 Edge 不在前台", "ERROR")
                 return 4
-            puzzle_rect = page.rect(puzzle)
+            t0 = time.perf_counter()
             try:
-                shot = ImageGrab.grab(bbox=puzzle_rect)
+                image = grab_rgb(puzzle_rect)
             except Exception as exc:
                 log(f"截取拼图失败: {exc}", "ERROR")
                 return 5
-            image = np.asarray(shot.convert("RGB"))
+            t_grab += time.perf_counter() - t0
             image_hash = _image_hash(image)
             now = time.monotonic()
             if image_hash in recent_set:
@@ -320,32 +498,30 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
                     )
                 if now - stale_since[image_hash] < STALE_WAIT:
                     stable_hash = None
-                    time.sleep(0.1)
+                    time.sleep(0.04)
                     continue
                 log(f"等待 {STALE_WAIT:.0f} 秒后拼图仍未变化, 按当前拼图继续", "WARN")
                 recent_set.discard(image_hash)
-            if image_hash == last_detected_hash:
-                bbox, count, hole_color = last_detection
-            else:
-                bbox, count, hole_color = detect_hole(image)
-                last_detected_hash = image_hash
-                last_detection = (bbox, count, hole_color)
+            if stable_hash != image_hash:
+                stable_hash = image_hash
+                time.sleep(STABILITY_DELAY)
+                continue
+            t0 = time.perf_counter()
+            bbox, count, hole_color = detect_hole(image)
+            t_detect += time.perf_counter() - t0
             if bbox is None:
                 stable_hash = None
-                time.sleep(0.1)
+                time.sleep(0.04)
                 continue
-            if stable_hash == image_hash:
-                final = (
-                    puzzle_rect,
-                    bbox,
-                    count,
-                    hole_color,
-                    image_hash,
-                    page.rect(slider),
-                )
-                break
-            stable_hash = image_hash
-            time.sleep(STABILITY_DELAY)
+            final = (
+                puzzle_rect,
+                bbox,
+                count,
+                hole_color,
+                image_hash,
+                slider_rect,
+            )
+            break
         if final is None:
             log("没有识别到稳定的目标缺口", "ERROR")
             return 5
@@ -364,7 +540,11 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
             f"puzzle={puzzle_rect} hole_bbox={box} pixels={count} "
             f"hole_color={hole_color} hash={image_hash[:10]} "
             f"target_center={target_center_x:.1f} piece_center={initial_piece_center_x:.1f} "
-            f"delta={delta:.1f} slider={slider_rect}"
+            f"delta={delta:.1f} slider={slider_rect} "
+            f"drag={'slow' if slow_drag else 'fast'} "
+            f"prep={time.perf_counter() - started_at:.2f}s "
+            f"frames={loop_count} title={t_title:.2f} widget={t_widget:.2f} "
+            f"grab={t_grab:.2f} detect={t_detect:.2f}"
         )
         if dry_run:
             log("dry-run: 未拖动")
@@ -376,17 +556,25 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
         recent_hashes.append(image_hash)
         recent_hashes = recent_hashes[-STATE_HASH_LIMIT:]
         _save_recent_hashes(recent_hashes)
-        if not drag_slider(hwnd, start_x, start_y, int(round(delta))):
+        if not drag_slider(hwnd, start_x, start_y, int(round(delta)), slow=slow_drag):
             log("无法让 Edge 保持前台或无法发送鼠标拖动", "ERROR")
             return 4
         end = time.monotonic() + 6.0
         while time.monotonic() < end:
             if not page.dialog_visible(xk_macro.CAPTCHA_TITLE):
-                log("图形验证弹窗已消失", "OK")
+                log(
+                    f"图形验证弹窗已消失 (求解 {time.perf_counter() - started_at:.2f} 秒)",
+                    "OK",
+                )
                 return 0
-            time.sleep(0.05)
+            time.sleep(0.02)
         log("已拖动滑块, 但图形验证弹窗仍在", "ERROR")
         return 2
+
+
+def solve_page(page, hwnd: int, dry_run: bool = False, slow_drag: bool = False) -> int:
+    """在已有 UIA 上下文的线程中直接使用给定页面求解."""
+    return solve(hwnd, dry_run=dry_run, page=page, slow_drag=slow_drag)
 
 
 def main(argv=None) -> int:
