@@ -46,15 +46,17 @@ PIECE_CENTER_RATIO = 49.5 / 706.0
 
 # 页面会复用验证码弹窗; 新图加载完成前可能短暂显示上一次的拼图.
 # 因此先等一小段时间, 并排除最近使用过的拼图指纹.
-INITIAL_SETTLE = 1.0
+# 正常已记录过指纹时等 0.15 秒, 首次运行没有指纹记录时多等一会儿.
+FIRST_RUN_SETTLE = 0.8
+NORMAL_SETTLE = 0.15
 READY_TIMEOUT = 12.0
 STALE_WAIT = 4.0
-STABILITY_DELAY = 0.3
+STABILITY_DELAY = 0.12
 STATE_HASH_LIMIT = 5
 
 
 def log(message: str, level: str = "INFO") -> None:
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     line = f"{stamp} [{level}] {message}"
     print(line, flush=True)
     try:
@@ -102,7 +104,7 @@ def _ensure_foreground(hwnd: int) -> bool:
         return True
     if not xk_macro.focus_window(hwnd):
         return False
-    time.sleep(0.15)
+    time.sleep(0.05)
     return xk_macro._is_foreground(hwnd)
 
 
@@ -162,15 +164,19 @@ def detect_hole(image: np.ndarray):
     min_height = 48.0 * scale
     max_height = 115.0 * scale
 
-    colors, counts = np.unique(image.reshape(-1, 3), axis=0, return_counts=True)
-    order = np.argsort(counts)[::-1]
+    # 把 RGB 打包成一个 uint32 后做一维计数, 比按 axis=0 对三列去重快很多.
+    packed = image[:, :, 0].astype(np.uint32) << 16
+    packed |= image[:, :, 1].astype(np.uint32) << 8
+    packed |= image[:, :, 2].astype(np.uint32)
+    values, counts = np.unique(packed.ravel(), return_counts=True)
+    eligible = np.flatnonzero(counts >= min_area)
+    if eligible.size == 0:
+        return None, 0, None
+    order = eligible[np.argsort(counts[eligible])[::-1]][:60]
     candidates = []
-    for index in order[:60]:
-        total = int(counts[index])
-        if total < min_area:
-            continue
-        color = colors[index]
-        mask = np.all(image == color, axis=2)
+    for index in order:
+        value = int(values[index])
+        mask = packed == value
         components = _components(mask)
         if not components:
             continue
@@ -188,7 +194,8 @@ def detect_hole(image: np.ndarray):
             continue
         if aspect < 0.55 or aspect > 1.25:
             continue
-        candidates.append((count, bbox, color.tolist(), round(fill, 3)))
+        color = [(value >> 16) & 255, (value >> 8) & 255, value & 255]
+        candidates.append((count, bbox, color, round(fill, 3)))
     if not candidates:
         return None, 0, None
     # 缺口是纯色大块; 符合条件的候选中面积最大的就是目标.
@@ -228,7 +235,7 @@ def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
     end_x = start_x + int(round(delta_x))
     end_y = start_y
     auto.SetCursorPos(start_x, start_y)
-    time.sleep(0.15)
+    time.sleep(0.05)
     auto.mouse_event(
         auto.MouseEventFlag.LeftDown | auto.MouseEventFlag.Absolute,
         start_x * 65535 // screen_width,
@@ -236,13 +243,13 @@ def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
         0,
         0,
     )
-    time.sleep(0.12)
-    steps = 64
+    time.sleep(0.04)
+    steps = 40
     for index in range(1, steps + 1):
         t = index / steps
         eased = 0.5 - 0.5 * math.cos(math.pi * t)
         x = int(round(start_x + delta_x * eased))
-        y = start_y + (1 if index in (37, 38, 39) else 0)
+        y = start_y + (1 if index in (19, 20, 21) else 0)
         auto.mouse_event(
             auto.MouseEventFlag.Move | auto.MouseEventFlag.Absolute,
             x * 65535 // screen_width,
@@ -250,8 +257,8 @@ def drag_slider(hwnd: int, start_x: int, start_y: int, delta_x: int) -> bool:
             0,
             0,
         )
-        time.sleep(0.012)
-    time.sleep(0.12)
+        time.sleep(0.009)
+    time.sleep(0.05)
     auto.mouse_event(
         auto.MouseEventFlag.LeftUp | auto.MouseEventFlag.Absolute,
         end_x * 65535 // screen_width,
@@ -274,12 +281,14 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
         recent_set = set(recent_hashes)
         stale_since = {}
         stable_hash = None
+        last_detected_hash = None
+        last_detection = None
         final = None
         if not _ensure_foreground(hwnd):
             log("无法把 Edge 切换到前台", "ERROR")
             return 4
         # 给验证码弹窗留出时间加载这次的新图, 避免使用上一次的残留画面.
-        time.sleep(INITIAL_SETTLE)
+        time.sleep(NORMAL_SETTLE if recent_hashes else FIRST_RUN_SETTLE)
         deadline = time.monotonic() + READY_TIMEOUT
         while time.monotonic() < deadline:
             if not page.dialog_visible(xk_macro.CAPTCHA_TITLE):
@@ -288,7 +297,7 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
             puzzle, slider = find_captcha_widgets(page)
             if puzzle is None or slider is None:
                 stable_hash = None
-                time.sleep(0.1)
+                time.sleep(0.05)
                 continue
             if not _ensure_foreground(hwnd):
                 log("等待拼图时 Edge 不在前台", "ERROR")
@@ -301,11 +310,6 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
                 return 5
             image = np.asarray(shot.convert("RGB"))
             image_hash = _image_hash(image)
-            bbox, count, hole_color = detect_hole(image)
-            if bbox is None:
-                stable_hash = None
-                time.sleep(0.15)
-                continue
             now = time.monotonic()
             if image_hash in recent_set:
                 if image_hash not in stale_since:
@@ -316,10 +320,20 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
                     )
                 if now - stale_since[image_hash] < STALE_WAIT:
                     stable_hash = None
-                    time.sleep(0.15)
+                    time.sleep(0.1)
                     continue
                 log(f"等待 {STALE_WAIT:.0f} 秒后拼图仍未变化, 按当前拼图继续", "WARN")
                 recent_set.discard(image_hash)
+            if image_hash == last_detected_hash:
+                bbox, count, hole_color = last_detection
+            else:
+                bbox, count, hole_color = detect_hole(image)
+                last_detected_hash = image_hash
+                last_detection = (bbox, count, hole_color)
+            if bbox is None:
+                stable_hash = None
+                time.sleep(0.1)
+                continue
             if stable_hash == image_hash:
                 final = (
                     puzzle_rect,
@@ -370,7 +384,7 @@ def solve(hwnd: int, dry_run: bool = False) -> int:
             if not page.dialog_visible(xk_macro.CAPTCHA_TITLE):
                 log("图形验证弹窗已消失", "OK")
                 return 0
-            time.sleep(0.1)
+            time.sleep(0.05)
         log("已拖动滑块, 但图形验证弹窗仍在", "ERROR")
         return 2
 

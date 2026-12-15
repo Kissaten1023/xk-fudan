@@ -42,7 +42,7 @@ SOLVER_FILE = BASE_DIR / "captcha_solver.py"
 SOLVER_LOG_FILE = BASE_DIR / "captcha_solver.log"
 SOLVER_TIMEOUT = 35.0
 RESULT_TIMEOUT = 90.0
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 
 def enable_dpi_awareness() -> None:
@@ -183,10 +183,10 @@ def focus_window(hwnd: int, timeout: float = 1.5) -> bool:
 def set_clipboard(text: str) -> None:
     for _ in range(6):
         if auto.SetClipboardText(text):
-            time.sleep(0.04)
+            time.sleep(0.02)
             if auto.GetClipboardText() == text:
                 return
-        time.sleep(0.05)
+        time.sleep(0.03)
     raise AutomationError("写入剪贴板失败, 请关闭占用剪贴板的程序后重试")
 
 
@@ -459,7 +459,7 @@ def find_selection_window(timeout: float = 6.0):
             last_error = str(exc)
         if time.monotonic() - start >= timeout:
             break
-        time.sleep(0.25)
+        time.sleep(0.1)
     detail = f" ({last_error})" if last_error else ""
     raise AutomationError(
         "找不到 Edge 选课窗口. 请在浏览器所在的桌面运行本程序, "
@@ -551,7 +551,7 @@ _log_lock = threading.Lock()
 
 def append_file_log(message: str, level: str = "INFO") -> None:
     try:
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         with _log_lock:
             with LOG_FILE.open("a", encoding="utf-8") as file:
                 file.write(f"{stamp} [{level}] {message}\n")
@@ -597,6 +597,7 @@ class MacroWorker(threading.Thread):
             self.status("继续运行", "wait")
 
     def run(self) -> None:
+        started_at = time.monotonic()
         try:
             with auto.UIAutomationInitializerInThread():
                 self.status("正在查找 Edge 选课窗口...", "wait")
@@ -608,7 +609,7 @@ class MacroWorker(threading.Thread):
                     raise AutomationError(
                         "无法把 Edge 切换到前台. 请确认 Edge 未最小化, 且本程序运行在浏览器所在桌面"
                     )
-                time.sleep(0.2)
+                time.sleep(0.05)
                 self._initial_page_check()
                 self.status("页面就绪, 准备开始", "ok")
                 for index, code in enumerate(self.codes):
@@ -623,12 +624,13 @@ class MacroWorker(threading.Thread):
                     else:
                         self.processed += 1
                         self.row(index, "已处理")
-                self.status(
-                    f"全部完成, 处理 {self.processed} 行, 跳过 {self.skipped} 行", "ok"
+                elapsed = time.monotonic() - started_at
+                summary = (
+                    f"全部完成, 处理 {self.processed} 行, 跳过 {self.skipped} 行, "
+                    f"用时 {elapsed:.1f} 秒"
                 )
-                self.log(
-                    f"全部完成, 处理 {self.processed} 行, 跳过 {self.skipped} 行", "ok"
-                )
+                self.status(summary, "ok")
+                self.log(summary, "ok")
         except Stopped:
             if self.current_index >= 0:
                 self.row(self.current_index, "已停止")
@@ -678,7 +680,7 @@ class MacroWorker(threading.Thread):
             raise AutomationError("选课页面未初始化")
         if not focus_window(page.hwnd):
             raise AutomationError("无法把 Edge 切换到前台")
-        time.sleep(0.12)
+        time.sleep(0.03)
         ensure_clean_page(page)
         course, task, query = page.form_controls()
         if task is None:
@@ -694,26 +696,29 @@ class MacroWorker(threading.Thread):
         if not focus_window(page.hwnd):
             raise AutomationError("无法把 Edge 切换到前台")
         click_point = page.center(task)
-        auto.Click(click_point[0], click_point[1], waitTime=0.08)
-        time.sleep(0.08)
+        auto.Click(click_point[0], click_point[1], waitTime=0.03)
+        time.sleep(0.02)
         if not _is_foreground(page.hwnd):
             raise AutomationError("点击输入框后 Edge 没有保持在前台")
-        auto.SendKeys("{Ctrl}a", interval=0.01, waitTime=0.04)
-        auto.SendKeys("{Delete}", interval=0.01, waitTime=0.04)
+        auto.SendKeys("{Ctrl}a", interval=0.01, waitTime=0.012)
+        auto.SendKeys("{Delete}", interval=0.01, waitTime=0.012)
         set_clipboard(code)
         if not _is_foreground(page.hwnd):
             raise AutomationError("写入剪贴板后 Edge 没有保持在前台")
-        auto.SendKeys("{Ctrl}v", interval=0.01, waitTime=0.12)
-        time.sleep(0.08)
+        auto.SendKeys("{Ctrl}v", interval=0.01, waitTime=0.04)
+        time.sleep(0.02)
         pasted = ""
         for _ in range(12):
-            fresh_task = page.find_input_by_label(TASK_LABEL)
-            if fresh_task is None:
-                raise AutomationError("粘贴后找不到“任务信息”输入框")
-            pasted = page.field_value(fresh_task).strip()
+            try:
+                pasted = page.field_value(task).strip()
+            except Exception:
+                task = page.find_input_by_label(TASK_LABEL)
+                if task is None:
+                    raise AutomationError("粘贴后找不到“任务信息”输入框")
+                pasted = page.field_value(task).strip()
             if pasted == code:
                 break
-            time.sleep(0.05)
+            time.sleep(0.02)
         if pasted != code:
             raise AutomationError(
                 f"“任务信息”框内容不是当前行: 期望 {code!r}, 实际 {pasted!r}"
@@ -725,7 +730,7 @@ class MacroWorker(threading.Thread):
         if not focus_window(page.hwnd):
             raise AutomationError("无法把 Edge 切换到前台")
         query_point = page.center(query)
-        auto.Click(query_point[0], query_point[1], waitTime=0.06)
+        auto.Click(query_point[0], query_point[1], waitTime=0.02)
         self.status("查询中, 等待唯一结果", "wait")
         self.log(f"已查询 {code}, 等待唯一结果")
 
@@ -737,7 +742,7 @@ class MacroWorker(threading.Thread):
         if not focus_window(page.hwnd):
             raise AutomationError("无法把 Edge 切换到前台")
         select_point = page.center(select_button)
-        auto.Click(select_point[0], select_point[1], waitTime=0.06)
+        auto.Click(select_point[0], select_point[1], waitTime=0.02)
         self.status("已点击选课, 等待自动图形验证", "warn")
         self.log("已点击选课, 停止输入, 等待自动图形验证", "warn")
         self.row(index, "等待验证")
@@ -748,7 +753,7 @@ class MacroWorker(threading.Thread):
         else:
             self.status("结果弹窗已关闭, 继续下一行", "wait")
             self.log("结果弹窗已关闭, 继续下一行; 本次结果确认不是程序自动完成", "warn")
-        time.sleep(0.15)
+        time.sleep(0.05)
         return "selected"
 
     def _wait_for_unique_result(self, code: str):
@@ -800,7 +805,7 @@ class MacroWorker(threading.Thread):
             else:
                 stable_select = 0
                 stable_already = 0
-            time.sleep(0.08)
+            time.sleep(0.04)
         if len(last_cells) == 1:
             cell_name = _com_safe(lambda: last_cells[0].CurrentName, "") or ""
             state = (
@@ -819,7 +824,7 @@ class MacroWorker(threading.Thread):
         if not focus_window(page.hwnd):
             raise AutomationError(f"无法把 Edge 切换到前台以{action}")
         point = page.center(element)
-        auto.Click(point[0], point[1], waitTime=0.1)
+        auto.Click(point[0], point[1], waitTime=0.04)
 
     def _wait_result_closed(self, timeout: float = 3.0) -> bool:
         end = time.monotonic() + timeout
@@ -828,7 +833,7 @@ class MacroWorker(threading.Thread):
                 raise Stopped()
             if not self.page.dialog_visible(RESULT_TITLE):
                 return True
-            time.sleep(0.06)
+            time.sleep(0.03)
         return False
 
     @staticmethod
@@ -903,7 +908,7 @@ class MacroWorker(threading.Thread):
                 # 终止子进程时可能仍处于按住滑块的状态.
                 self._release_left_mouse()
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         exit_code = proc.poll()
         if timed_out:
             tail = self._solver_log_tail()
@@ -968,7 +973,7 @@ class MacroWorker(threading.Thread):
                     self._click_control(prompt_button, "点击确认提示")
                     last_prompt = prompt_text
                     last_prompt_at = time.monotonic()
-                    time.sleep(0.25)
+                    time.sleep(0.1)
                     continue
 
             result = page.dialog_visible(RESULT_TITLE)
@@ -1016,7 +1021,7 @@ class MacroWorker(threading.Thread):
             ):
                 last_warning = now
                 self.log("已点击选课, 暂未检测到验证或结果弹窗, 继续等待页面响应", "warn")
-            time.sleep(0.1)
+            time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
